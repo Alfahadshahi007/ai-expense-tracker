@@ -2,6 +2,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ai-expense-tracker
+  labels:
+    app: ai-expense-tracker
 spec:
   replicas: 2
   selector:
@@ -11,24 +13,65 @@ spec:
     metadata:
       labels:
         app: ai-expense-tracker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8501"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: expense-tracker
           image: ai-expense-tracker:latest
           ports:
             - containerPort: 8501
+          envFrom:
+            - secretRef:
+                name: expense-tracker-secrets
           livenessProbe:
             httpGet:
               path: /_stcore/health
               port: 8501
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 5
+            periodSeconds: 10
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: ai-expense-tracker-svc
 spec:
+  type: ClusterIP
   selector:
     app: ai-expense-tracker
   ports:
     - port: 80
       targetPort: 8501
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-expense-tracker-ingress
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - expenses.example.com
+      secretName: expense-tracker-tls-cert
+  rules:
+    - host: expenses.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-expense-tracker-svc
+                port:
+                  number: 80

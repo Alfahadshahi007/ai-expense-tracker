@@ -1,0 +1,12 @@
+rules:
+  - id: SIEM-001
+    name: Repeated LLM API Authentication Failures
+    severity: high
+    splunk_spl: 'index=ai_expense_tracker "event.action"="AUTH_FAILURE" | stats count by service.name, bin(_time, 5m) | where count >= 3'
+    sentinel_kql: 'ExpenseTrackerSecurity_CL | where event_action_s == "AUTH_FAILURE" | summarize Count=count() by bin(TimeGenerated, 5m) | where Count >= 3'
+
+  - id: SIEM-002
+    name: High-Value Expense Anomaly
+    severity: medium
+    splunk_spl: 'index=ai_expense_tracker "event.action"="ANOMALY_HIGH_VALUE_TXN" | table _time, message, metadata.amount'
+    sentinel_kql: 'ExpenseTrackerSecurity_CL | where event_action_s == "ANOMALY_HIGH_VALUE_TXN" | project TimeGenerated, message_s, metadata_amount_d'

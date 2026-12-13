@@ -44,7 +44,7 @@ class ExpenseLLMService:
         sys_prompt = f'Today is {today_str}. Extract expenses into strict JSON: {{"expenses": [{{"expense_date": "YYYY-MM-DD", "category": "<allowed>", "description": "<text>", "amount": <positive_float>, "payment_method": "<method>"}}]}}. Allowed: Food & Dining, Groceries, Transport, Utilities & Bills, Shopping, Healthcare, Entertainment, Travel, Other.'
         start = time.perf_counter()
         try:
-            comp = self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_text}], temperature=0.1, response_format={"type": "json_object"})
+            comp = self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_text}], temperature=0.0, response_format={"type": "json_object"})
             parsed = ExtractedExpenseBatch.model_validate(json.loads(comp.choices[0].message.content or "{}"))
             lat = time.perf_counter() - start
             LLM_REQUESTS_TOTAL.labels(operation="extract_expenses", status="success").inc()
