@@ -1,5 +1,7 @@
-streamlit
-pandas
-pydantic
-groq
-python-dotenv
+streamlit>=1.38.0
+pandas>=2.2.0
+pydantic>=2.8.0
+groq>=0.11.0
+python-dotenv>=1.0.1
+langfuse>=2.50.0
+pytest>=8.3.0
