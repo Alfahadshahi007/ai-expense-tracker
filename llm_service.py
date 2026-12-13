@@ -1,186 +1,68 @@
-﻿import json
-import os
-import time
+﻿import os, json, time
 from datetime import date
-from typing import Any, Dict, List, Literal, Optional
-
-from dotenv import load_dotenv
-from groq import Groq
+from typing import List, Dict, Any, Optional, Literal
 from pydantic import BaseModel, Field, field_validator
+from groq import Groq
+from telemetry import LLM_REQUESTS_TOTAL, LLM_LATENCY_SECONDS, PYDANTIC_VALIDATION_ERRORS, langsmith_traceable
 
-load_dotenv()
-
-ALLOWED_CATEGORIES = [
-    "Food & Dining",
-    "Groceries",
-    "Transport",
-    "Rent & Utilities",
-    "Shopping",
-    "Entertainment",
-    "Healthcare",
-    "Subscriptions",
-    "Other",
-]
-
-CategoryType = Literal[
-    "Food & Dining",
-    "Groceries",
-    "Transport",
-    "Rent & Utilities",
-    "Shopping",
-    "Entertainment",
-    "Healthcare",
-    "Subscriptions",
-    "Other",
-]
-
+ALLOWED_CATEGORIES = Literal["Food & Dining", "Groceries", "Transport", "Utilities & Bills", "Shopping", "Healthcare", "Entertainment", "Travel", "Other"]
 
 class ExpenseItem(BaseModel):
-    date: str = Field(..., description="ISO date YYYY-MM-DD")
-    category: CategoryType
-    amount: float = Field(..., gt=0, description="Positive expense amount")
-    description: str = Field(..., min_length=1, max_length=140)
+    expense_date: str
+    category: ALLOWED_CATEGORIES = Field(default="Other")
+    description: str = Field(..., min_length=1, max_length=200)
+    amount: float = Field(..., gt=0)
+    payment_method: str = Field(default="UPI/Card", max_length=50)
 
-    @field_validator("date")
+    @field_validator("expense_date")
     @classmethod
     def validate_iso_date(cls, v: str) -> str:
         date.fromisoformat(v)
         return v
 
-
 class ExtractedExpenseBatch(BaseModel):
     expenses: List[ExpenseItem]
 
-
-def get_secret(key: str, default: str = "") -> str:
-    """Resolve secrets from environment variables first, then Streamlit secrets."""
-    val = os.getenv(key, "").strip()
-    if val:
-        return val
-    try:
-        import streamlit as st
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return default
-
-
-def _get_langfuse_client():
-    pub = get_secret("LANGFUSE_PUBLIC_KEY")
-    sec = get_secret("LANGFUSE_SECRET_KEY")
-    host = get_secret("LANGFUSE_HOST", "https://cloud.langfuse.com")
-    if not (pub and sec):
-        return None
-    try:
-        from langfuse import Langfuse
-        return Langfuse(public_key=pub, secret_key=sec, host=host)
-    except Exception:
-        return None
-
-
-class ExpenseAIService:
+class ExpenseLLMService:
     def __init__(self, api_key: Optional[str] = None, model: str = "openai/gpt-oss-120b"):
-        self.api_key = api_key if api_key is not None else get_secret("GROQ_API_KEY")
+        self.api_key = api_key or os.getenv("GROQ_API_KEY")
         self.model = model
         self.client = Groq(api_key=self.api_key) if self.api_key else None
-        self.langfuse = _get_langfuse_client()
+        self.langfuse = None
+        if os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"):
+            try:
+                from langfuse import Langfuse
+                self.langfuse = Langfuse()
+            except Exception:
+                self.langfuse = None
 
-    @property
-    def is_configured(self) -> bool:
-        return bool(self.api_key)
-
-    @property
-    def monitoring_enabled(self) -> bool:
-        return self.langfuse is not None
-
-    def _trace_llm_call(
-        self,
-        name: str,
-        prompt: str,
-        output: str,
-        latency_ms: float,
-        usage: Optional[Dict[str, int]] = None,
-        status: str = "success",
-    ) -> None:
-        if not self.langfuse:
-            return
-        try:
-            trace = self.langfuse.trace(name=name, metadata={"model": self.model, "status": status})
-            trace.generation(
-                name=f"{name}_generation",
-                model=self.model,
-                input=prompt,
-                output=output,
-                usage=usage or {},
-                metadata={"latency_ms": round(latency_ms, 2)},
-            )
-            self.langfuse.flush()
-        except Exception:
-            pass
-
-    def extract_expenses_from_text(self, raw_text: str, reference_date: Optional[str] = None) -> List[Dict[str, Any]]:
+    @langsmith_traceable(name="groq_extract_expenses")
+    def extract_expenses(self, user_text: str, reference_date: Optional[str] = None) -> Dict[str, Any]:
         if not self.client:
-            raise ValueError("GROQ_API_KEY is not configured. Add it to .env or Streamlit Secrets.")
-
-        ref_day = reference_date or date.today().isoformat()
-        system_prompt = (
-            "You extract personal expenses from natural language into strict JSON. "
-            f"Today's date is {ref_day}. Resolve relative dates like 'yesterday' or 'last Friday' to YYYY-MM-DD. "
-            f"Map every item to one of these exact categories: {', '.join(ALLOWED_CATEGORIES)}. "
-            'Return ONLY valid JSON matching: {"expenses": [{"date": "YYYY-MM-DD", "category": "...", "amount": 12.5, "description": "..."}]}'
-        )
-
-        t0 = time.perf_counter()
-        completion = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": raw_text},
-            ],
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000
-        content = completion.choices[0].message.content or '{"expenses": []}'
-        usage = {
-            "input": getattr(completion.usage, "prompt_tokens", 0),
-            "output": getattr(completion.usage, "completion_tokens", 0),
-        }
-
+            raise RuntimeError("GROQ_API_KEY is missing.")
+        today_str = reference_date or date.today().isoformat()
+        sys_prompt = f'Today is {today_str}. Extract expenses into strict JSON: {{"expenses": [{{"expense_date": "YYYY-MM-DD", "category": "<allowed>", "description": "<text>", "amount": <positive_float>, "payment_method": "<method>"}}]}}. Allowed: Food & Dining, Groceries, Transport, Utilities & Bills, Shopping, Healthcare, Entertainment, Travel, Other.'
+        start = time.perf_counter()
         try:
-            parsed = ExtractedExpenseBatch.model_validate_json(content)
-            self._trace_llm_call("extract_expenses", raw_text, content, latency_ms, usage, status="success")
-            return [item.model_dump() for item in parsed.expenses]
+            comp = self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_text}], temperature=0.1, response_format={"type": "json_object"})
+            parsed = ExtractedExpenseBatch.model_validate(json.loads(comp.choices[0].message.content or "{}"))
+            lat = time.perf_counter() - start
+            LLM_REQUESTS_TOTAL.labels(operation="extract_expenses", status="success").inc()
+            LLM_LATENCY_SECONDS.labels(operation="extract_expenses").observe(lat)
+            return {"items": [i.model_dump() for i in parsed.expenses], "telemetry": {"latency_ms": round(lat * 1000, 1)}}
         except Exception as exc:
-            self._trace_llm_call("extract_expenses", raw_text, f"{content} | ERR: {exc}", latency_ms, usage, status="validation_error")
-            raise
+            LLM_REQUESTS_TOTAL.labels(operation="extract_expenses", status="error").inc()
+            PYDANTIC_VALIDATION_ERRORS.labels(source="llm_extraction").inc()
+            raise ValueError(f"Extraction validation failed: {exc}") from exc
 
-    def generate_grounded_insights(self, summary_payload: Dict[str, Any]) -> str:
+    @langsmith_traceable(name="groq_grounded_insights")
+    def generate_grounded_insights(self, sql_summary: Dict[str, Any], monthly_budget: float) -> str:
         if not self.client:
-            raise ValueError("GROQ_API_KEY is not configured. Add it to .env or Streamlit Secrets.")
-
-        serialized = json.dumps(summary_payload, indent=2)
-        system_prompt = (
-            "You are a concise personal finance analyst. Use ONLY the verified SQL metrics provided in JSON. "
-            "Never invent or recalculate numbers. Provide 3 short, actionable bullet points covering budget pacing, "
-            "top spending category, and one concrete saving tip."
-        )
-
-        t0 = time.perf_counter()
-        completion = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.2,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Verified monthly SQL summary:\n{serialized}"},
-            ],
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000
-        reply = completion.choices[0].message.content or "No insights generated."
-        usage = {
-            "input": getattr(completion.usage, "prompt_tokens", 0),
-            "output": getattr(completion.usage, "completion_tokens", 0),
-        }
-        self._trace_llm_call("grounded_insights", serialized, reply, latency_ms, usage, status="success")
-        return reply
+            raise RuntimeError("GROQ_API_KEY is missing.")
+        if sql_summary.get("transaction_count", 0) == 0:
+            return "No expenses recorded for this month yet."
+        start = time.perf_counter()
+        comp = self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": "Use ONLY verified SQL aggregates. Provide 3 short actionable bullet points."}, {"role": "user", "content": json.dumps({"sql_summary": sql_summary, "budget": monthly_budget})}], temperature=0.3)
+        LLM_REQUESTS_TOTAL.labels(operation="grounded_insights", status="success").inc()
+        LLM_LATENCY_SECONDS.labels(operation="grounded_insights").observe(time.perf_counter() - start)
+        return comp.choices[0].message.content or ""

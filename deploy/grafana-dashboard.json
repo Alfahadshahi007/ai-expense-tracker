@@ -1,0 +1,8 @@
+{
+  "title": "AI Expense Tracker - LLM & ETL Telemetry",
+  "panels": [
+    {"title": "LLM Request Rate", "type": "timeseries", "targets": [{"expr": "rate(expense_tracker_llm_requests_total[5m])"}]},
+    {"title": "P95 LLM Latency", "type": "timeseries", "targets": [{"expr": "histogram_quantile(0.95, rate(expense_tracker_llm_latency_seconds_bucket[5m]))"}]},
+    {"title": "CSV ETL Outcomes", "type": "stat", "targets": [{"expr": "expense_tracker_etl_rows_total"}]}
+  ]
+}

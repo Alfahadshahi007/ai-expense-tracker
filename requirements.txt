@@ -4,4 +4,6 @@ pydantic>=2.8.0
 groq>=0.11.0
 python-dotenv>=1.0.1
 langfuse>=2.50.0
+langsmith>=0.1.120
+prometheus-client>=0.20.0
 pytest>=8.3.0

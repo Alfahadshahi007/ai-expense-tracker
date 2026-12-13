@@ -1,171 +1,105 @@
-﻿import os
-import sqlite3
-from datetime import date
-from typing import Any, Dict, List, Optional
+﻿import os, sqlite3, hashlib
+from typing import List, Dict, Any, Optional
+import pandas as pd
 
-try:
-    import psycopg
-except ImportError:
-    psycopg = None
-
-DEFAULT_SQLITE_PATH = os.getenv("SQLITE_DB_PATH", "expenses.db")
-
-
-class ExpenseDatabase:
-    """Relational persistence supporting SQLite locally and PostgreSQL via DATABASE_URL."""
-
-    def __init__(self, sqlite_path: str = DEFAULT_SQLITE_PATH, database_url: Optional[str] = None):
-        self.sqlite_path = sqlite_path
-        self.database_url = database_url if database_url is not None else os.getenv("DATABASE_URL", "").strip()
-        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+class ExpenseRepository:
+    def __init__(self, db_url: Optional[str] = None):
+        self.db_url = db_url or os.getenv("DATABASE_URL", "sqlite:///expenses.db")
+        if self.db_url.startswith(("postgres://", "postgresql://")):
+            self.backend = "postgres"
+        elif self.db_url.startswith(("mysql://", "mysql+pymysql://")):
+            self.backend = "mysql"
+        else:
+            self.backend = "sqlite"
+            self.sqlite_path = self.db_url.replace("sqlite:///", "")
         self._init_schema()
 
     def _connect(self):
-        if self.is_postgres:
-            if psycopg is None:
-                raise RuntimeError("psycopg is required when DATABASE_URL is set.")
-            return psycopg.connect(self.database_url)
-        conn = sqlite3.connect(self.sqlite_path, check_same_thread=False)
+        if self.backend == "postgres":
+            import psycopg2
+            return psycopg2.connect(self.db_url)
+        if self.backend == "mysql":
+            import pymysql
+            from urllib.parse import urlparse
+            p = urlparse(self.db_url.replace("mysql+pymysql://", "mysql://"))
+            return pymysql.connect(host=p.hostname or "localhost", port=p.port or 3306, user=p.username or "root", password=p.password or "", database=p.path.lstrip("/") or "expenses")
+        conn = sqlite3.connect(self.sqlite_path)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _ph(self) -> str:
-        return "%s" if self.is_postgres else "?"
+        return "%s" if self.backend in ("postgres", "mysql") else "?"
 
     def _init_schema(self) -> None:
-        id_col = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
-        ddl = f"""
-        CREATE TABLE IF NOT EXISTS expenses (
-            id {id_col},
-            expense_date TEXT NOT NULL,
-            category TEXT NOT NULL,
-            amount REAL NOT NULL CHECK (amount > 0),
-            description TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'manual',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-        idx_date = "CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);"
-        idx_cat = "CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);"
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             cur = conn.cursor()
-            cur.execute(ddl)
-            cur.execute(idx_date)
-            cur.execute(idx_cat)
+            if self.backend == "postgres":
+                cur.execute("CREATE TABLE IF NOT EXISTS expenses (id SERIAL PRIMARY KEY, expense_date DATE NOT NULL, category VARCHAR(64) NOT NULL, description TEXT NOT NULL, amount NUMERIC(12,2) NOT NULL CHECK (amount > 0), payment_method VARCHAR(64) DEFAULT 'Other', row_hash VARCHAR(64) UNIQUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
+            elif self.backend == "mysql":
+                cur.execute("CREATE TABLE IF NOT EXISTS expenses (id INT AUTO_INCREMENT PRIMARY KEY, expense_date DATE NOT NULL, category VARCHAR(64) NOT NULL, description VARCHAR(512) NOT NULL, amount DECIMAL(12,2) NOT NULL, payment_method VARCHAR(64) DEFAULT 'Other', row_hash VARCHAR(64) UNIQUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
+            else:
+                cur.execute("CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, expense_date TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL CHECK (amount > 0), payment_method TEXT DEFAULT 'Other', row_hash TEXT UNIQUE, created_at TEXT DEFAULT CURRENT_TIMESTAMP);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses (expense_date);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses (category);")
             conn.commit()
+        finally:
+            conn.close()
 
-    def add_expenses(self, records: List[Dict[str, Any]]) -> int:
-        if not records:
+    @staticmethod
+    def compute_row_hash(item: Dict[str, Any]) -> str:
+        raw = f"{item['expense_date']}|{item['category'].strip().lower()}|{item['description'].strip().lower()}|{float(item['amount']):.2f}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def insert_expenses(self, items: List[Dict[str, Any]], deduplicate: bool = False) -> int:
+        if not items:
             return 0
         ph = self._ph()
-        sql = f"""
-        INSERT INTO expenses (expense_date, category, amount, description, source)
-        VALUES ({ph}, {ph}, {ph}, {ph}, {ph})
-        """
-        rows = [
-            (
-                str(r["date"]),
-                str(r["category"]),
-                round(float(r["amount"]), 2),
-                str(r["description"]).strip(),
-                str(r.get("source", "manual")),
-            )
-            for r in records
-        ]
-        with self._connect() as conn:
+        if deduplicate and self.backend == "sqlite":
+            sql = f"INSERT OR IGNORE INTO expenses (expense_date, category, description, amount, payment_method, row_hash) VALUES ({ph},{ph},{ph},{ph},{ph},{ph})"
+        elif deduplicate and self.backend == "postgres":
+            sql = f"INSERT INTO expenses (expense_date, category, description, amount, payment_method, row_hash) VALUES ({ph},{ph},{ph},{ph},{ph},{ph}) ON CONFLICT (row_hash) DO NOTHING"
+        elif deduplicate and self.backend == "mysql":
+            sql = f"INSERT IGNORE INTO expenses (expense_date, category, description, amount, payment_method, row_hash) VALUES ({ph},{ph},{ph},{ph},{ph},{ph})"
+        else:
+            sql = f"INSERT INTO expenses (expense_date, category, description, amount, payment_method, row_hash) VALUES ({ph},{ph},{ph},{ph},{ph},{ph})"
+        conn = self._connect()
+        inserted = 0
+        try:
             cur = conn.cursor()
-            cur.executemany(sql, rows)
+            for it in items:
+                rhash = self.compute_row_hash(it) if deduplicate else None
+                cur.execute(sql, (str(it["expense_date"]), str(it["category"]), str(it["description"]), float(it["amount"]), str(it.get("payment_method", "Other")), rhash))
+                inserted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.commit()
-        return len(rows)
+            return inserted
+        finally:
+            conn.close()
 
-    def fetch_expenses(
-        self,
-        month_prefix: Optional[str] = None,
-        categories: Optional[List[str]] = None,
-        search_text: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+    def fetch_expenses(self, month_prefix: Optional[str] = None) -> pd.DataFrame:
         ph = self._ph()
-        clauses: List[str] = []
-        params: List[Any] = []
-
-        if month_prefix:
-            clauses.append(f"expense_date LIKE {ph}")
-            params.append(f"{month_prefix}%")
-
-        if categories:
-            placeholders = ", ".join([ph] * len(categories))
-            clauses.append(f"category IN ({placeholders})")
-            params.extend(categories)
-
-        if search_text and search_text.strip():
-            clauses.append(f"LOWER(description) LIKE {ph}")
-            params.append(f"%{search_text.strip().lower()}%")
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-        SELECT id, expense_date AS date, category, amount, description, source
-        FROM expenses
-        {where_sql}
-        ORDER BY expense_date DESC, id DESC
-        """
-        with self._connect() as conn:
+        cast_expr = f"CAST(expense_date AS CHAR) LIKE {ph}" if self.backend == "mysql" else f"CAST(expense_date AS TEXT) LIKE {ph}"
+        where_sql = f"WHERE {cast_expr}" if month_prefix else ""
+        params = (f"{month_prefix}%",) if month_prefix else ()
+        conn = self._connect()
+        try:
             cur = conn.cursor()
-            cur.execute(sql, params)
-            cols = [desc[0] for desc in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+            cur.execute(f"SELECT id, expense_date, category, description, amount, payment_method FROM expenses {where_sql} ORDER BY expense_date DESC, id DESC", params)
+            cols = ["id", "expense_date", "category", "description", "amount", "payment_method"]
+            return pd.DataFrame([dict(zip(cols, r)) for r in cur.fetchall()], columns=cols)
+        finally:
+            conn.close()
 
-    def get_monthly_summary(self, month_prefix: str, monthly_budget: float) -> Dict[str, Any]:
+    def get_monthly_summary(self, month_prefix: str) -> Dict[str, Any]:
         ph = self._ph()
-        sql = f"""
-        SELECT category, ROUND(SUM(amount), 2) AS total, COUNT(*) AS tx_count
-        FROM expenses
-        WHERE expense_date LIKE {ph}
-        GROUP BY category
-        ORDER BY total DESC
-        """
-        with self._connect() as conn:
+        cast_expr = f"CAST(expense_date AS CHAR) LIKE {ph}" if self.backend == "mysql" else f"CAST(expense_date AS TEXT) LIKE {ph}"
+        conn = self._connect()
+        try:
             cur = conn.cursor()
-            cur.execute(sql, [f"{month_prefix}%"])
-            rows = cur.fetchall()
-
-        by_category = {row[0]: float(row[1]) for row in rows}
-        total_spent = round(sum(by_category.values()), 2)
-        tx_count = sum(int(row[2]) for row in rows)
-        remaining = round(monthly_budget - total_spent, 2)
-        pct_used = round((total_spent / monthly_budget) * 100, 1) if monthly_budget > 0 else 0.0
-
-        return {
-            "month": month_prefix,
-            "monthly_budget": round(monthly_budget, 2),
-            "total_spent": total_spent,
-            "remaining_budget": remaining,
-            "budget_used_pct": pct_used,
-            "transaction_count": tx_count,
-            "category_totals": by_category,
-        }
-
-    def delete_expense(self, expense_id: int) -> None:
-        ph = self._ph()
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute(f"DELETE FROM expenses WHERE id = {ph}", [expense_id])
-            conn.commit()
-
-    def clear_all(self) -> None:
-        with self._connect() as conn:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM expenses")
-            conn.commit()
-
-    def load_sample_data(self) -> int:
-        today = date.today()
-        ym = today.strftime("%Y-%m")
-        samples = [
-            {"date": f"{ym}-01", "category": "Rent & Utilities", "amount": 14500.00, "description": "Apartment rent & electricity", "source": "sample"},
-            {"date": f"{ym}-03", "category": "Food & Dining", "amount": 420.00, "description": "Lunch and filter coffee", "source": "sample"},
-            {"date": f"{ym}-05", "category": "Groceries", "amount": 1850.00, "description": "Weekly supermarket groceries", "source": "sample"},
-            {"date": f"{ym}-07", "category": "Transport", "amount": 650.00, "description": "Metro card recharge & cab", "source": "sample"},
-            {"date": f"{ym}-09", "category": "Subscriptions", "amount": 799.00, "description": "Cloud & internet plan", "source": "sample"},
-            {"date": f"{ym}-11", "category": "Healthcare", "amount": 1200.00, "description": "Pharmacy & checkup", "source": "sample"},
-        ]
-        return self.add_expenses(samples)
+            cur.execute(f"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM expenses WHERE {cast_expr}", (f"{month_prefix}%",))
+            total_amt, tx_count = cur.fetchone()
+            cur.execute(f"SELECT category, SUM(amount) AS total, COUNT(*) FROM expenses WHERE {cast_expr} GROUP BY category ORDER BY total DESC", (f"{month_prefix}%",))
+            breakdown = [{"category": r[0], "total": round(float(r[1]), 2), "count": int(r[2])} for r in cur.fetchall()]
+            return {"month": month_prefix, "total_spent": round(float(total_amt or 0.0), 2), "transaction_count": int(tx_count or 0), "by_category": breakdown}
+        finally:
+            conn.close()
