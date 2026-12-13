@@ -42,6 +42,11 @@ class ExpenseRepository:
                 cur.execute("CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, expense_date TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL CHECK (amount > 0), payment_method TEXT DEFAULT 'Other', row_hash TEXT UNIQUE, created_at TEXT DEFAULT CURRENT_TIMESTAMP);")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses (expense_date);")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses (category);")
+                existing_cols = {r[1] for r in cur.execute("PRAGMA table_info(expenses)").fetchall()}
+                if "payment_method" not in existing_cols:
+                    cur.execute("ALTER TABLE expenses ADD COLUMN payment_method TEXT DEFAULT 'Other';")
+                if "row_hash" not in existing_cols:
+                    cur.execute("ALTER TABLE expenses ADD COLUMN row_hash TEXT;")
             conn.commit()
         finally:
             conn.close()
